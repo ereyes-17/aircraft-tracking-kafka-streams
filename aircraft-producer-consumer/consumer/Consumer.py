@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from aircraft import Aircraft, TransportAircraft, FighterAircraft, BomberAircraft
+from consumer.LoadEngine import LoadEngine
 
 CONFIG = {
     'bootstrap.servers': 'localhost:9092',
@@ -61,6 +62,7 @@ class Consumer:
     def __init__(self, read_rate: float = 1.0, assignment_mode: str = "subscribe", partition: int | None = None):
         self.consumer = KafkaConsumer(CONFIG)
         self.read_interval = 1.0 / read_rate
+        self.load_engine = LoadEngine()
 
         if assignment_mode == "assign":
             if partition is None:
@@ -86,5 +88,13 @@ class Consumer:
                 key = event.key().decode('utf-8') if event.key() else None
                 value = event.value().decode('utf-8') if event.value() else None
                 aircraft = parse_aircraft(value)
+                try:
+                    self.load_engine.upsert_aircraft(aircraft)
+                except Exception as e:
+                    print(f"CONSUMER: Postgres upsert failed for {aircraft.icao24}: {e}")
+                try:
+                    self.load_engine.store_location(aircraft)
+                except Exception as e:
+                    print(f"CONSUMER: MongoDB insert failed for {aircraft.icao24}: {e}")
                 #print(f"CONSUMER: Received event: {aircraft}")
                 time.sleep(self.read_interval)

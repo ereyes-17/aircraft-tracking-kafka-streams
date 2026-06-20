@@ -19,6 +19,9 @@
 - [Running Both](#running-both)
 - [Bonus: Lag, Monitoring & Horizontal Scaling](#bonus-lag-monitoring--horizontal-scaling)
 - [Datastream Module — PyFlink Word Count](#datastream-module--pyflink-word-count)
+- [Querying the Databases](#querying-the-databases)
+- [Elasticsearch & Logstash](#elasticsearch--logstash)
+- [Kibana — Visualizing Your Data](#kibana--visualizing-your-data)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -411,6 +414,310 @@ cd /opt/kafka/bin
 ```
 
 > `Consumer group has no active members` is expected — Flink uses `assign()` internally rather than `subscribe()`, so it bypasses Kafka's group membership protocol. Offsets are still committed and lag is still tracked.
+
+---
+
+## Querying the Databases
+
+The consumer writes to two stores: **Postgres** for aircraft identity/metadata and **MongoDB** for location history.
+
+---
+
+### Postgres — Aircraft Metadata
+
+Connect via `psql` inside the Docker container:
+
+```bash
+docker compose exec postgres psql -U aircraft -d aircraft_tracking
+```
+
+Useful queries:
+
+```sql
+-- All tracked aircraft
+SELECT * FROM aircraft;
+
+-- Filter by type
+SELECT * FROM aircraft WHERE type = 'fighter';
+SELECT * FROM aircraft WHERE type = 'bomber';
+SELECT * FROM aircraft WHERE type = 'transport';
+
+-- Fighter aircraft and their weapon loadouts
+SELECT icao24, callsign, origin_country, weapon_loadout FROM aircraft WHERE type = 'fighter';
+
+-- Count by type
+SELECT type, COUNT(*) FROM aircraft GROUP BY type;
+```
+
+---
+
+### MongoDB — Aircraft Location History
+
+Connect via `mongosh` inside the Docker container:
+
+```bash
+docker compose exec mongo mongosh
+```
+
+Useful queries:
+
+```js
+use aircraft_tracking
+
+// All location snapshots
+db.aircraft_locations.find().pretty()
+
+// Snapshots for a specific aircraft
+db.aircraft_locations.find({ icao24: "ftr123" }).pretty()
+
+// Most recent snapshot for each aircraft
+db.aircraft_locations.aggregate([
+  { $sort: { timestamp: -1 } },
+  { $group: { _id: "$icao24", latest: { $first: "$$ROOT" } } }
+]).pretty()
+
+// Aircraft currently in the air
+db.aircraft_locations.aggregate([
+  { $sort: { timestamp: -1 } },
+  { $group: { _id: "$icao24", latest: { $first: "$$ROOT" } } },
+  { $match: { "latest.on_ground": false } }
+]).pretty()
+
+// Count snapshots per aircraft
+db.aircraft_locations.aggregate([
+  { $group: { _id: "$icao24", snapshots: { $sum: 1 } } },
+  { $sort: { snapshots: -1 } }
+]).pretty()
+```
+
+---
+
+## Elasticsearch & Logstash
+
+Logstash acts as the bridge between the two databases and Elasticsearch, running two independent pipelines.
+
+| Pipeline | Source | ES index | Sync strategy |
+|---|---|---|---|
+| `postgres-aircraft` | Postgres `aircraft` table | `aircraft` | Full poll every 30 s; `icao24` as document ID |
+| `mongo-locations` | MongoDB `aircraft_locations` | `aircraft_locations` | Incremental by `_id`; new documents only |
+
+---
+
+### Start Elasticsearch & Logstash
+
+Logstash waits for Elasticsearch, Postgres, and MongoDB to be healthy before starting.
+
+```bash
+docker compose up -d
+```
+
+On first run, Logstash builds a custom image (installs the MongoDB plugin and downloads the PostgreSQL JDBC driver). This takes a few minutes:
+
+```bash
+docker compose build logstash   # only needed once, or after changes to logstash/Dockerfile
+docker compose up -d
+```
+
+---
+
+### Verify Elasticsearch is Up
+
+```bash
+curl http://localhost:9200/_cluster/health?pretty
+```
+
+Expected: `"status": "yellow"` or `"green"` (yellow is normal for single-node).
+
+---
+
+### Verify Logstash Pipelines Started
+
+```bash
+docker compose logs -f logstash
+```
+
+Look for:
+```
+Pipeline started {"pipeline.id"=>"postgres-aircraft"}
+Pipeline started {"pipeline.id"=>"mongo-locations"}
+```
+
+---
+
+### Verify Indices and Document Counts
+
+```bash
+# List all indices with document counts
+curl http://localhost:9200/_cat/indices?v
+```
+
+After the first poll cycle (~30 s) you should see both indices with a non-zero `docs.count`.
+
+---
+
+### Query Elasticsearch
+
+```bash
+# All aircraft metadata (synced from Postgres)
+curl http://localhost:9200/aircraft/_search?pretty
+
+# All location snapshots (synced from MongoDB)
+curl http://localhost:9200/aircraft_locations/_search?pretty
+
+# Search for a specific aircraft by icao24
+curl "http://localhost:9200/aircraft/_search?pretty" \
+  -H 'Content-Type: application/json' \
+  -d '{"query": {"term": {"icao24.keyword": "ftr123"}}}'
+
+# Fighter aircraft only
+curl "http://localhost:9200/aircraft/_search?pretty" \
+  -H 'Content-Type: application/json' \
+  -d '{"query": {"term": {"type.keyword": "fighter"}}}'
+
+# Location snapshots for a specific aircraft, newest first
+curl "http://localhost:9200/aircraft_locations/_search?pretty" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": {"term": {"icao24.keyword": "ftr123"}},
+    "sort": [{"timestamp": {"order": "desc"}}]
+  }'
+
+# Aircraft currently airborne
+curl "http://localhost:9200/aircraft_locations/_search?pretty" \
+  -H 'Content-Type: application/json' \
+  -d '{"query": {"term": {"on_ground": false}}}'
+```
+
+---
+
+### Troubleshooting Logstash
+
+| Symptom | Likely Cause | Fix |
+|---|---|---|
+| Pipelines never start | Elasticsearch not yet healthy | Wait — Logstash retries on startup; watch `docker compose logs logstash` |
+| `mongo-locations` index missing | MongoDB plugin failed to install | Run `docker compose build --no-cache logstash` |
+| `postgres-aircraft` index missing | JDBC driver download failed during build | Run `docker compose build --no-cache logstash` |
+| `docs.count` stays 0 | No data in source DBs yet | Start the producer and consumer first, then wait one poll cycle |
+| 400 errors in Logstash logs | Field mapping conflict on existing index | Delete the index (`curl -X DELETE http://localhost:9200/aircraft`) and let Logstash recreate it |
+
+---
+
+## Kibana — Visualizing Your Data
+
+Kibana is available at **http://localhost:5601** once `docker compose up -d` is running. Allow ~60 seconds for it to fully start.
+
+---
+
+### Step 1 — Create Data Views
+
+Before you can explore or visualise data you need to register each Elasticsearch index as a data view.
+
+1. Open **http://localhost:5601**
+2. Navigate to **Stack Management** (bottom of the left sidebar) → **Data Views**
+3. Click **Create data view** and create one for each index:
+
+| Name | Index pattern | Timestamp field |
+|---|---|---|
+| Aircraft Metadata | `aircraft` | — (no time field) |
+| Aircraft Locations | `aircraft_locations` | `timestamp` |
+
+---
+
+### Step 2 — Explore Data in Discover
+
+1. Click **Discover** in the left sidebar
+2. Select the **Aircraft Locations** data view from the dropdown
+3. Set the time range (top right) — use **Last 1 hour** or **Today**
+4. Documents appear in the table. Click any row to expand all fields
+
+**Search with Lucene** — click the `KQL` dropdown next to the search bar and switch to **Lucene**:
+
+Kibana's search bar supports two query languages — switch between them by clicking the language badge on the left of the search bar.
+
+**KQL (default)** — spaces around operators, no colon for comparisons:
+```
+# Airborne aircraft
+on_ground: false
+
+# Fast aircraft above 35,000 ft
+velocity >= 600 and baro_altitude >= 35000
+
+# Specific aircraft
+icao24: ftr*
+
+# Combined
+velocity >= 600 and on_ground: false
+```
+
+**Lucene** — colon-based, bracket range syntax (avoid `*` as a bound for numeric fields):
+```
+# Airborne aircraft
+on_ground:false
+
+# Fast aircraft above 35,000 ft
+velocity:[600 TO 99999] AND baro_altitude:[35000 TO 99999]
+
+# Specific aircraft
+icao24:ftr*
+
+# Combined
+velocity:[600 TO 99999] AND on_ground:false
+```
+
+---
+
+### Step 3 — Build a Dashboard
+
+1. Click **Dashboards** in the left sidebar → **Create dashboard**
+2. Click **Create visualization** to add panels
+
+**Suggested panels:**
+
+| Panel | Type | Index | Config |
+|---|---|---|---|
+| Aircraft count by type | Pie chart | `aircraft` | Slice by `type.keyword` |
+| Location updates over time | Bar / Area chart | `aircraft_locations` | X-axis: `timestamp`, Y-axis: Count |
+| Average velocity by aircraft | Metric / Bar | `aircraft_locations` | Group by `icao24.keyword`, metric: avg `velocity` |
+| Airborne vs grounded | Donut chart | `aircraft_locations` | Slice by `on_ground` |
+| Altitude over time (one aircraft) | Line chart | `aircraft_locations` | Filter `icao24.keyword:ftr*`, X: `timestamp`, Y: avg `baro_altitude` |
+
+3. Save the dashboard with a name like **Aircraft Tracking Overview**
+
+---
+
+### Step 4 — Use Maps (Location Visualisation)
+
+Kibana's **Maps** app can plot aircraft positions on a world map.
+
+1. Click **Maps** in the left sidebar
+2. Click **Add layer** → **Documents**
+3. Select the **Aircraft Locations** data view
+4. Set **Geospatial field** — Kibana needs a `geo_point` field. Since the index stores separate `latitude` and `longitude` fields you first need to add a mapping:
+
+```bash
+# Add a geo_point mapping before Logstash creates the index
+curl -X PUT http://localhost:9200/aircraft_locations \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "mappings": {
+      "properties": {
+        "location": { "type": "geo_point" }
+      }
+    }
+  }'
+```
+
+Then update the Logstash MongoDB pipeline to set a `location` field:
+
+```ruby
+# In logstash/pipelines/mongodb.conf — inside the filter block
+mutate {
+  add_field => { "[location][lat]" => "%{latitude}" }
+  add_field => { "[location][lon]" => "%{longitude}" }
+}
+```
+
+> **Note:** Drop and recreate the `aircraft_locations` index after adding the mapping, then restart Logstash to re-ingest.
 
 ---
 

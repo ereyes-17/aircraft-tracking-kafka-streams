@@ -1,0 +1,5 @@
+- pipeline.id: postgres-aircraft
+  path.config: "/usr/share/logstash/pipeline/postgres.conf"
+
+- pipeline.id: mongo-locations
+  path.config: "/usr/share/logstash/pipeline/mongodb.conf"

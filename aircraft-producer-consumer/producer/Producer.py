@@ -21,6 +21,8 @@ CONFIG = {
 
 AIRCRAFT_TOPIC = "aircraft-tracking"
 
+AIRCRAFT_SPAWN_INTERVAL = 30  # seconds between adding a new aircraft
+
 class Producer:
     def __init__(self, publish_rate: float = 1.0):
         self.producer = KafkaProducer(CONFIG)
@@ -28,6 +30,7 @@ class Producer:
         self.publish_interval = 1.0 / publish_rate
         self.tracking_aircraft = self.generate_aircraft_data()
         self.next_index = 0
+        self.last_spawn_time = time.time()
 
     def test_kafka_connection(self):
         try:
@@ -39,6 +42,13 @@ class Producer:
 
     def run(self):
         while True:
+            now = time.time()
+            if now - self.last_spawn_time >= AIRCRAFT_SPAWN_INTERVAL:
+                new_aircraft = self.create_random_aircraft()
+                self.tracking_aircraft.append(new_aircraft)
+                print(f"PRODUCER: Added new aircraft {new_aircraft.icao24} to tracking list ({len(self.tracking_aircraft)} total)")
+                self.last_spawn_time = now
+
             aircraft = self.tracking_aircraft[self.next_index]
             self.next_index = (self.next_index + 1) % len(self.tracking_aircraft)
 
@@ -64,20 +74,19 @@ class Producer:
             print(f"PRODUCER: Failed to publish event for aircraft {aircraft.icao24}: {e}")
             
 
-    def generate_aircraft_data(self) -> list[Aircraft]:
+    def create_random_aircraft(self) -> Aircraft:
         now = int(time.time())
-
         fighters = ["AIM-9", "AIM-120", "Meteor"]
         bombers = ["FAB-500", "JDAM", "MK-82"]
         cargo_caps = ["40 tons", "80 tons", "100 tons"]
 
-        aircraft_pool = [
-            FighterAircraft(
+        aircraft_type = random.choice(["fighter", "bomber", "transport"])
+        if aircraft_type == "fighter":
+            return FighterAircraft(
                 f"ftr{random.randint(100, 999)}",
                 f"Fighter{random.randint(1, 99)}",
                 random.choice(["USA", "UK", "France"]),
-                now,
-                now,
+                now, now,
                 random.uniform(-170.0, 170.0),
                 random.uniform(-80.0, 80.0),
                 random.randint(22000, 42000),
@@ -86,13 +95,13 @@ class Producer:
                 random.randint(0, 359),
                 random.randint(-2500, 2500),
                 random.choice(fighters),
-            ),
-            BomberAircraft(
+            )
+        elif aircraft_type == "bomber":
+            return BomberAircraft(
                 f"bmb{random.randint(100, 999)}",
                 f"Bomber{random.randint(1, 99)}",
                 random.choice(["USA", "Russia", "China"]),
-                now,
-                now,
+                now, now,
                 random.uniform(-170.0, 170.0),
                 random.uniform(-80.0, 80.0),
                 random.randint(18000, 38000),
@@ -101,13 +110,13 @@ class Producer:
                 random.randint(0, 359),
                 random.randint(-2200, 2200),
                 random.choice(bombers),
-            ),
-            TransportAircraft(
+            )
+        else:
+            return TransportAircraft(
                 f"trn{random.randint(100, 999)}",
                 f"Transport{random.randint(1, 99)}",
                 random.choice(["USA", "Germany", "Japan", "India"]),
-                now,
-                now,
+                now, now,
                 random.uniform(-170.0, 170.0),
                 random.uniform(-80.0, 80.0),
                 random.randint(12000, 32000),
@@ -116,8 +125,8 @@ class Producer:
                 random.randint(0, 359),
                 random.randint(-1800, 1800),
                 random.choice(cargo_caps),
-            ),
-        ]
+            )
 
+    def generate_aircraft_data(self) -> list[Aircraft]:
         fleet_size = random.randint(1, 3)
-        return random.sample(aircraft_pool, fleet_size)
+        return [self.create_random_aircraft() for _ in range(fleet_size)]

@@ -1,2 +1,3 @@
 confluent-kafka
 apache-flink
+psycopg2-binary
