@@ -22,9 +22,12 @@ CONFIG = {
 AIRCRAFT_TOPIC = "aircraft-tracking"
 
 class Producer:
-    def __init__(self):
+    def __init__(self, publish_rate: float = 1.0):
         self.producer = KafkaProducer(CONFIG)
+        self.publish_rate = publish_rate
+        self.publish_interval = 1.0 / publish_rate
         self.tracking_aircraft = self.generate_aircraft_data()
+        self.next_index = 0
 
     def test_kafka_connection(self):
         try:
@@ -36,28 +39,21 @@ class Producer:
 
     def run(self):
         while True:
-            # update lat and long with random values to simulate movement
-            for aircraft in self.tracking_aircraft:
-                if not aircraft.on_ground:
-                    aircraft.latitude += random.choice([-2.01, 2.01])
-                    aircraft.longitude += random.choice([-1.01, 1.11])
+            aircraft = self.tracking_aircraft[self.next_index]
+            self.next_index = (self.next_index + 1) % len(self.tracking_aircraft)
 
-                aircraft.velocity += random.choice([-10, 10])
+            # Update one aircraft per publish to honor target message rate.
+            if not aircraft.on_ground:
+                aircraft.latitude += random.choice([-2.01, 2.01])
+                aircraft.longitude += random.choice([-1.01, 1.11])
 
-                #print("PRODUCER: Updated Aircraft Data:", aircraft)
+            aircraft.velocity += random.choice([-10, 10])
 
-            time.sleep(5)  # simulate delay between updates
+            if aircraft.on_ground and int(time.time()) % 15 == 0:
+                aircraft.on_ground = False
 
-            for aircraft in self.tracking_aircraft:
-                self.publish_event(aircraft)
-
-            # check if at least 15 seconds to simulate the aircaft taking off
-            if int(time.time()) % 15 == 0:
-                for aircraft in self.tracking_aircraft:
-                    if aircraft.on_ground:
-                        aircraft.on_ground = False
-                        #print(f"PRODUCER: Aircraft {aircraft.icao24} has taken off.")
-                        self.publish_event(aircraft)
+            self.publish_event(aircraft)
+            time.sleep(self.publish_interval)
 
     def publish_event(self, aircraft: Aircraft):
         try:
@@ -69,9 +65,59 @@ class Producer:
             
 
     def generate_aircraft_data(self) -> list[Aircraft]:
-        # This is just a placeholder for generating aircraft data
-        return [
-            FighterAircraft("abc123", "Fighter1", "USA", 1620000000, 1620000000, -122.4194, 37.7749, 30000, random.choice([True, False]), 500, 90, 0, "AIM-120"),
-            BomberAircraft("def456", "Bomber1", "Russia", 1620000000, 1620000000, 37.6173, 55.7558, 35000, random.choice([True, False]), 400, 180, -500, "FAB-500"),
-            TransportAircraft("ghi789", "Transport1", "China", 1620000000, 1620000000, 116.4074, 39.9042, 20000, random.choice([True, False]), 300, 270, -1000, "100 tons")
+        now = int(time.time())
+
+        fighters = ["AIM-9", "AIM-120", "Meteor"]
+        bombers = ["FAB-500", "JDAM", "MK-82"]
+        cargo_caps = ["40 tons", "80 tons", "100 tons"]
+
+        aircraft_pool = [
+            FighterAircraft(
+                f"ftr{random.randint(100, 999)}",
+                f"Fighter{random.randint(1, 99)}",
+                random.choice(["USA", "UK", "France"]),
+                now,
+                now,
+                random.uniform(-170.0, 170.0),
+                random.uniform(-80.0, 80.0),
+                random.randint(22000, 42000),
+                random.choice([True, False]),
+                random.randint(350, 750),
+                random.randint(0, 359),
+                random.randint(-2500, 2500),
+                random.choice(fighters),
+            ),
+            BomberAircraft(
+                f"bmb{random.randint(100, 999)}",
+                f"Bomber{random.randint(1, 99)}",
+                random.choice(["USA", "Russia", "China"]),
+                now,
+                now,
+                random.uniform(-170.0, 170.0),
+                random.uniform(-80.0, 80.0),
+                random.randint(18000, 38000),
+                random.choice([True, False]),
+                random.randint(280, 620),
+                random.randint(0, 359),
+                random.randint(-2200, 2200),
+                random.choice(bombers),
+            ),
+            TransportAircraft(
+                f"trn{random.randint(100, 999)}",
+                f"Transport{random.randint(1, 99)}",
+                random.choice(["USA", "Germany", "Japan", "India"]),
+                now,
+                now,
+                random.uniform(-170.0, 170.0),
+                random.uniform(-80.0, 80.0),
+                random.randint(12000, 32000),
+                random.choice([True, False]),
+                random.randint(220, 520),
+                random.randint(0, 359),
+                random.randint(-1800, 1800),
+                random.choice(cargo_caps),
+            ),
         ]
+
+        fleet_size = random.randint(1, 3)
+        return random.sample(aircraft_pool, fleet_size)

@@ -1,6 +1,7 @@
-from confluent_kafka import Consumer as KafkaConsumer, KafkaError
+from confluent_kafka import Consumer as KafkaConsumer, KafkaError, TopicPartition
 import re
 import sys
+import time
 from pathlib import Path
 
 # Add parent directory to path for imports
@@ -20,7 +21,7 @@ AIRCRAFT_TOPIC = "aircraft-tracking"
 def parse_aircraft(value: str) -> Aircraft:
     match = re.match(r'^(\w+)\((.+)\)$', value, re.DOTALL)
     if not match:
-        raise ValueError(f"Cannot parse aircraft string: {value}")
+        raise ValueError(f"CONSUMER: Cannot parse aircraft string: {value}")
 
     class_name = match.group(1)
     inner = match.group(2)
@@ -57,24 +58,33 @@ def parse_aircraft(value: str) -> Aircraft:
 
 
 class Consumer:
-    def __init__(self):
+    def __init__(self, read_rate: float = 1.0, assignment_mode: str = "subscribe", partition: int | None = None):
         self.consumer = KafkaConsumer(CONFIG)
-        self.consumer.subscribe([AIRCRAFT_TOPIC], on_assign=(lambda consumer, partitions: print("assigned")))
-        print(f"CONSUMER: Successfully subscribed to {AIRCRAFT_TOPIC}")
+        self.read_interval = 1.0 / read_rate
+
+        if assignment_mode == "assign":
+            if partition is None:
+                raise ValueError("CONSUMER: partition is required when assignment_mode is 'assign'.")
+            self.consumer.assign([TopicPartition(AIRCRAFT_TOPIC, partition)])
+            print(f"CONSUMER: Manually assigned to {AIRCRAFT_TOPIC} partition {partition}")
+        else:
+            self.consumer.subscribe([AIRCRAFT_TOPIC], on_assign=(lambda consumer, partitions: print("assigned")))
+            print(f"CONSUMER: Successfully subscribed to {AIRCRAFT_TOPIC}")
 
     def run(self):
         while True:
-            event = self.consumer.poll(1.0)
+            event = self.consumer.poll(0.1)
             if event is None:
                 continue
             if event.error():
-                if event.error().code() == KafkaError.PARTITION_EOF:
+                if event.error().code() == KafkaError._PARTITION_EOF:
                     continue
                 else:
-                    print(f"Error: {event.error()}")
+                    print(f"CONSUMER: Error: {event.error()}")
                     break
             else:
                 key = event.key().decode('utf-8') if event.key() else None
                 value = event.value().decode('utf-8') if event.value() else None
                 aircraft = parse_aircraft(value)
-                print(f"CONSUMER: Received event: {aircraft}")
+                #print(f"CONSUMER: Received event: {aircraft}")
+                time.sleep(self.read_interval)
